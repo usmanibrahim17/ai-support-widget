@@ -1,18 +1,25 @@
 import base64
 import io
+import ipaddress
 import os
 import re
+import socket
+import threading
+import time
+import uuid
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 import google.generativeai as genai
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pypdf import PdfReader
 from supabase import Client, create_client
 
@@ -20,7 +27,6 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")  # no longer used; kept for future reference
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_EMBEDDING_MODEL = "models/gemini-embedding-001"
 EMBEDDING_DIMENSIONS = 768
@@ -29,8 +35,23 @@ CHUNK_SIZE = 500
 CHUNK_OVERLAP = 50
 CHAT_MATCH_COUNT = 3
 CHAT_HISTORY_LIMIT = 20
-# Cosine similarity from the RPC is expected in the 0..1 range.
-CHAT_CONFIDENCE_THRESHOLD = 0.60
+
+# --- Abuse limits -----------------------------------------------------------
+MAX_QUESTION_CHARS = 1000
+MAX_HISTORY_TURNS = 20
+MAX_HISTORY_TURN_CHARS = 2000
+MAX_TEXT_UPLOAD_CHARS = 200_000
+MAX_PDF_BASE64_CHARS = 3_000_000  # ~2.2 MB PDF; Vercel caps request bodies at 4.5 MB
+MAX_URL_FETCH_BYTES = 2_000_000
+MAX_CHUNKS_PER_DOCUMENT = 400
+MAX_FIELD_CHARS = 2000
+# Sliding-window limits: (max requests, window seconds).
+RATE_LIMITS = {
+    "chat_ip": (20, 60),
+    "chat_business": (300, 3600),
+    "escalate_ip": (5, 60),
+    "ingest_user": (30, 3600),
+}
 ESCALATION_MESSAGE = "I don't know, let me connect you with someone who can help."
 DEFAULT_BUSINESS_NAME = "this business"
 DEFAULT_BUSINESS_DESCRIPTION = ""
@@ -62,41 +83,104 @@ app.add_middleware(
 
 
 class UploadRequest(BaseModel):
-    business_id: str
     source_type: Literal["text", "pdf", "url"]
-    content: str
-    title: str | None = None
-
-
-class ProcessRequest(BaseModel):
-    business_id: str
+    content: str = Field(max_length=MAX_PDF_BASE64_CHARS)
+    title: str | None = Field(default=None, max_length=200)
 
 
 class HistoryTurn(BaseModel):
     role: Literal["user", "assistant"]
-    content: str
+    content: str = Field(max_length=MAX_HISTORY_TURN_CHARS)
 
 
 class ChatRequest(BaseModel):
-    business_id: str
-    question: str
-    history: list[HistoryTurn] = []
+    business_id: uuid.UUID
+    question: str = Field(max_length=MAX_QUESTION_CHARS)
+    history: list[HistoryTurn] = Field(default=[], max_length=MAX_HISTORY_TURNS)
 
 
 class EscalateRequest(BaseModel):
-    business_id: str
-    chat_log_id: str
-    visitor_email: str
+    business_id: uuid.UUID
+    chat_log_id: uuid.UUID
+    visitor_email: str = Field(max_length=254)
 
 
 class BusinessProfileRequest(BaseModel):
-    business_id: str
-    name: str | None = None
-    description: str | None = None
-    tone: str | None = None
+    name: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=MAX_FIELD_CHARS)
+    tone: str | None = Field(default=None, max_length=200)
 
 
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+# --- Rate limiting ------------------------------------------------------------
+# In-memory sliding window. On serverless this is per-instance (best effort);
+# for a hard global limit put Redis/Upstash or Vercel WAF rules in front.
+_rate_hits: dict[str, deque] = defaultdict(deque)
+_rate_lock = threading.Lock()
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _rate_limit(bucket: str, key: str) -> None:
+    limit, window = RATE_LIMITS[bucket]
+    now = time.monotonic()
+    with _rate_lock:
+        hits = _rate_hits[f"{bucket}:{key}"]
+        while hits and now - hits[0] > window:
+            hits.popleft()
+        if len(hits) >= limit:
+            raise HTTPException(status_code=429, detail="Too many requests, slow down")
+        hits.append(now)
+        if len(_rate_hits) > 50_000:  # crude memory cap
+            for stale in [k for k, v in _rate_hits.items() if not v][:10_000]:
+                _rate_hits.pop(stale, None)
+
+
+# --- Auth ---------------------------------------------------------------------
+def current_business_id(authorization: str | None = Header(default=None)) -> str:
+    """Verify the Supabase JWT and return the caller's user id (== business id)."""
+    if supabase is None:
+        raise HTTPException(status_code=500, detail="Supabase is not configured")
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing bearer token")
+    token = authorization[7:].strip()
+    try:
+        user = supabase.auth.get_user(token).user
+    except Exception:
+        user = None
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    return str(user.id)
+
+
+def _assert_public_url(url: str) -> None:
+    """Block SSRF: only http(s) URLs resolving to public IPs."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Only http(s) URLs are allowed")
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or 443)
+    except socket.gaierror as exc:
+        raise ValueError("Could not resolve URL host") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            raise ValueError("URL points to a non-public address")
+
+
+@app.exception_handler(HTTPException)
+async def _http_exception_handler(_request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"status": "error", "message": exc.detail},
+    )
 
 
 def _error_response(message: str, status_code: int = 400) -> JSONResponse:
@@ -108,19 +192,35 @@ def _error_response(message: str, status_code: int = 400) -> JSONResponse:
 
 def _extract_text(source_type: str, content: str) -> str:
     if source_type == "text":
+        if len(content) > MAX_TEXT_UPLOAD_CHARS:
+            raise ValueError(f"Text is too long (max {MAX_TEXT_UPLOAD_CHARS} characters)")
         return content.strip()
 
     if source_type == "url":
+        url = content.strip()
         try:
-            response = requests.get(content, timeout=30)
-            response.raise_for_status()
+            body = b""
+            # Follow redirects manually so every hop is re-checked against SSRF.
+            for _ in range(4):
+                _assert_public_url(url)
+                response = requests.get(
+                    url, timeout=15, stream=True, allow_redirects=False
+                )
+                if response.is_redirect:
+                    url = requests.compat.urljoin(url, response.headers.get("location", ""))
+                    continue
+                response.raise_for_status()
+                body = response.raw.read(MAX_URL_FETCH_BYTES, decode_content=True)
+                break
+            else:
+                raise ValueError("Too many redirects")
         except requests.RequestException as exc:
-            raise ValueError(f"Failed to fetch URL: {exc}") from exc
+            raise ValueError("Failed to fetch URL") from exc
 
-        soup = BeautifulSoup(response.text, "html.parser")
+        soup = BeautifulSoup(body.decode(response.encoding or "utf-8", "replace"), "html.parser")
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
-        return soup.get_text(separator="\n", strip=True)
+        return soup.get_text(separator="\n", strip=True)[:MAX_TEXT_UPLOAD_CHARS]
 
     if source_type == "pdf":
         try:
@@ -134,7 +234,7 @@ def _extract_text(source_type: str, content: str) -> str:
         except Exception as exc:
             raise ValueError(f"Failed to parse PDF: {exc}") from exc
 
-        text = "\n".join(pages).strip()
+        text = "\n".join(pages).strip()[:MAX_TEXT_UPLOAD_CHARS]
         if not text:
             raise ValueError("PDF contains no extractable text")
         return text
@@ -318,33 +418,11 @@ def _match_chunks(
         "match_count": match_count,
         "filter_business_id": business_id,
     }
-    print(
-        "[chat-debug] rpc_params="
-        f"{{'query_embedding': <{type(query_embedding).__name__} "
-        f"len={len(query_embedding)} first5={query_embedding[:5]!r}>, "
-        f"'match_count': {match_count}}}"
-    )
-
     try:
-        result = supabase.rpc(
-            "match_chunks",
-            params,
-        ).execute()
+        result = supabase.rpc("match_chunks", params).execute()
     except Exception as exc:
-        print(f"[chat-debug] rpc_exception_type={type(exc).__name__}")
-        print(f"[chat-debug] rpc_exception_repr={exc!r}")
-        print(f"[chat-debug] rpc_exception_message={str(exc)}")
-        if hasattr(exc, "response"):
-            print(f"[chat-debug] rpc_exception_response={getattr(exc, 'response')!r}")
-        if hasattr(exc, "args"):
-            print(f"[chat-debug] rpc_exception_args={getattr(exc, 'args')!r}")
-        raise RuntimeError(
-            "Failed to search chunks with RPC function `match_chunks`. "
-            "Create the SQL function first, then try again. "
-            f"Details: {exc}"
-        ) from exc
+        raise RuntimeError("Failed to search the knowledge base") from exc
 
-    print(f"[chat-debug] rpc_raw_response={result!r}")
     return result.data or []
 
 
@@ -376,59 +454,18 @@ def _save_chat_log(
     return result.data[0]["id"]
 
 
-@app.get("/api/py/helloFastApi")
-def hello_fast_api():
-    return {"message": "Hello from FastAPI"}
 
-
-@app.get("/api/py/test-connection")
-def test_connection():
-    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
-        return JSONResponse(
-            status_code=500,
-            content={
-                "status": "error",
-                "supabase": "failed",
-                "message": "Missing SUPABASE_URL or SUPABASE_SERVICE_KEY in environment",
-            },
-        )
-
-    if supabase is None:
-        return JSONResponse(
-            status_code=500,
-            content={
-                "status": "error",
-                "supabase": "failed",
-                "message": "Supabase client failed to initialize",
-            },
-        )
-
-    try:
-        supabase.table("documents").select("*").limit(1).execute()
-    except Exception as exc:
-        return JSONResponse(
-            status_code=500,
-            content={
-                "status": "error",
-                "supabase": "failed",
-                "message": str(exc),
-            },
-        )
-
-    return {"status": "connected", "supabase": "ok"}
+@app.get("/api/py/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.post("/api/py/upload")
-def upload_document(body: UploadRequest):
-    if supabase is None:
-        return _error_response(
-            "Supabase is not configured — check SUPABASE_URL and SUPABASE_SERVICE_KEY",
-            status_code=500,
-        )
-
-    business_id = body.business_id.strip()
-    if not business_id:
-        return _error_response("business_id is required")
+def upload_document(
+    body: UploadRequest,
+    business_id: str = Depends(current_business_id),
+):
+    _rate_limit("ingest_user", business_id)
 
     try:
         raw_content = _extract_text(body.source_type, body.content)
@@ -447,51 +484,43 @@ def upload_document(body: UploadRequest):
 
     try:
         result = supabase.table("documents").insert(row).execute()
-    except Exception as exc:
-        return _error_response(f"Failed to save document: {exc}", status_code=500)
+    except Exception:
+        return _error_response("Failed to save document", status_code=500)
 
     if not result.data:
-        return _error_response("Failed to save document: no data returned", status_code=500)
-
-    document = result.data[0]
-    document_id = document.get("id")
-    preview = raw_content[:300]
+        return _error_response("Failed to save document", status_code=500)
 
     return {
         "status": "ok",
-        "id": document_id,
-        "preview": preview,
+        "id": result.data[0].get("id"),
+        "preview": raw_content[:300],
     }
 
 
 @app.post("/api/py/process/{document_id}")
-def process_document(document_id: str, body: ProcessRequest):
-    if supabase is None:
-        return _error_response(
-            "Supabase is not configured — check SUPABASE_URL and SUPABASE_SERVICE_KEY",
-            status_code=500,
-        )
-
-    business_id = body.business_id.strip()
-    if not business_id:
-        return _error_response("business_id is required")
+def process_document(
+    document_id: uuid.UUID,
+    business_id: str = Depends(current_business_id),
+):
+    _rate_limit("ingest_user", business_id)
+    document_id = str(document_id)
 
     try:
         result = (
             supabase.table("documents")
             .select("id, business_id, raw_content")
             .eq("id", document_id)
+            .eq("business_id", business_id)
             .limit(1)
             .execute()
         )
-    except Exception as exc:
-        return _error_response(f"Failed to load document: {exc}", status_code=500)
+    except Exception:
+        return _error_response("Failed to load document", status_code=500)
 
-    if not result.data or result.data[0].get("business_id") != business_id:
-        return _error_response(f"Document {document_id} was not found", status_code=404)
+    if not result.data:
+        return _error_response("Document was not found", status_code=404)
 
-    document = result.data[0]
-    raw_content = (document.get("raw_content") or "").strip()
+    raw_content = (result.data[0].get("raw_content") or "").strip()
     if not raw_content:
         return _error_response("Document has no raw_content to process")
 
@@ -499,6 +528,11 @@ def process_document(document_id: str, body: ProcessRequest):
         chunks = _chunk_text(raw_content)
     except ValueError as exc:
         return _error_response(str(exc))
+
+    if len(chunks) > MAX_CHUNKS_PER_DOCUMENT:
+        return _error_response(
+            f"Document is too large (max {MAX_CHUNKS_PER_DOCUMENT} chunks)"
+        )
 
     rows = []
     try:
@@ -510,13 +544,13 @@ def process_document(document_id: str, body: ProcessRequest):
                     "embedding": _create_embedding(chunk),
                 }
             )
-    except RuntimeError as exc:
-        return _error_response(str(exc), status_code=502)
+    except RuntimeError:
+        return _error_response("Embedding service unavailable", status_code=502)
 
     try:
         insert_result = supabase.table("chunks").insert(rows).execute()
-    except Exception as exc:
-        return _error_response(f"Failed to save chunks: {exc}", status_code=500)
+    except Exception:
+        return _error_response("Failed to save chunks", status_code=500)
 
     chunks_created = len(insert_result.data) if insert_result.data else len(rows)
 
@@ -528,16 +562,13 @@ def process_document(document_id: str, body: ProcessRequest):
 
 
 @app.post("/api/py/chat")
-def chat(body: ChatRequest):
+def chat(body: ChatRequest, request: Request):
     if supabase is None:
-        return _error_response(
-            "Supabase is not configured — check SUPABASE_URL and SUPABASE_SERVICE_KEY",
-            status_code=500,
-        )
+        return _error_response("Service is not configured", status_code=500)
 
-    business_id = body.business_id.strip()
-    if not business_id:
-        return _error_response("business_id is required")
+    business_id = str(body.business_id)
+    _rate_limit("chat_ip", _client_ip(request))
+    _rate_limit("chat_business", business_id)
 
     question = body.question.strip()
     if not question:
@@ -547,58 +578,29 @@ def chat(body: ChatRequest):
 
     try:
         question_embedding = _create_embedding(question)
-    except RuntimeError as exc:
-        return _error_response(str(exc), status_code=502)
-
-    print(
-        "[chat-debug] "
-        f"embedding_length={len(question_embedding)} "
-        f"embedding_first5={question_embedding[:5]!r}"
-    )
+    except RuntimeError:
+        return _error_response("Embedding service unavailable", status_code=502)
 
     try:
         matches = _match_chunks(question_embedding, business_id, CHAT_MATCH_COUNT)
-    except RuntimeError as exc:
-        return _error_response(str(exc), status_code=500)
-
-    print(f"[chat-debug] question={question!r}")
-    print(f"[chat-debug] match_count_returned={len(matches)}")
-    print(f"[chat-debug] confidence_threshold={CHAT_CONFIDENCE_THRESHOLD}")
-    for index, match in enumerate(matches, start=1):
-        print(
-            "[chat-debug] "
-            f"match_{index} similarity={match.get('similarity', 0)} "
-            f"content={match.get('content', '')!r}"
-        )
+    except RuntimeError:
+        return _error_response("Failed to search the knowledge base", status_code=500)
 
     top_chunks = matches[:CHAT_MATCH_COUNT]
-    top_similarity = float(top_chunks[0].get("similarity", 0)) if top_chunks else 0.0
-    print(
-        "[chat-debug] "
-        f"top_similarity={top_similarity} "
-        f"confidence_threshold={CHAT_CONFIDENCE_THRESHOLD} "
-        "(informational only — no longer drives the escalate decision)"
-    )
 
     try:
         answer = _create_chat_completion(question, top_chunks, profile, body.history)
-    except RuntimeError as exc:
-        return _error_response(str(exc), status_code=502)
+    except RuntimeError:
+        return _error_response("Chat service unavailable", status_code=502)
 
-    # Escalate only when the model actually returned the exact "I don't know"
-    # fallback — not from similarity score alone, so confident answers and
-    # greetings/small talk never get flagged regardless of chunk similarity.
+    # Escalate only when the model returned the exact "I don't know" fallback,
+    # so confident answers and small talk are never flagged by similarity alone.
     was_escalated = answer.strip().lower() == ESCALATION_MESSAGE.lower()
-    print(
-        "[chat-debug] "
-        "escalate_condition=(answer == ESCALATION_MESSAGE) "
-        f"was_escalated={was_escalated}"
-    )
 
     try:
         chat_log_id = _save_chat_log(business_id, question, answer, was_escalated)
-    except RuntimeError as exc:
-        return _error_response(str(exc), status_code=500)
+    except RuntimeError:
+        return _error_response("Failed to save chat log", status_code=500)
 
     return {
         "answer": answer,
@@ -608,22 +610,15 @@ def chat(body: ChatRequest):
 
 
 @app.post("/api/py/escalate")
-def escalate(body: EscalateRequest):
+def escalate(body: EscalateRequest, request: Request):
     if supabase is None:
-        return _error_response(
-            "Supabase is not configured — check SUPABASE_URL and SUPABASE_SERVICE_KEY",
-            status_code=500,
-        )
+        return _error_response("Service is not configured", status_code=500)
 
-    business_id = body.business_id.strip()
-    chat_log_id = body.chat_log_id.strip()
+    _rate_limit("escalate_ip", _client_ip(request))
+
+    business_id = str(body.business_id)
+    chat_log_id = str(body.chat_log_id)
     visitor_email = body.visitor_email.strip()
-
-    if not business_id:
-        return _error_response("business_id is required")
-
-    if not chat_log_id:
-        return _error_response("chat_log_id is required")
 
     if not visitor_email or not EMAIL_PATTERN.match(visitor_email):
         return _error_response("visitor_email is not a valid email address")
@@ -631,55 +626,38 @@ def escalate(body: EscalateRequest):
     try:
         chat_log_result = (
             supabase.table("chat_logs")
-            .select("id, business_id")
+            .select("id")
             .eq("id", chat_log_id)
+            .eq("business_id", business_id)
             .limit(1)
             .execute()
         )
-    except Exception as exc:
-        return _error_response(f"Failed to look up chat log: {exc}", status_code=500)
+    except Exception:
+        return _error_response("Failed to look up chat log", status_code=500)
 
-    if (
-        not chat_log_result.data
-        or chat_log_result.data[0].get("business_id") != business_id
-    ):
-        return _error_response(f"chat_log {chat_log_id} was not found", status_code=404)
+    if not chat_log_result.data:
+        return _error_response("chat_log was not found", status_code=404)
 
     try:
         insert_result = (
             supabase.table("escalations")
-            .insert(
-                {
-                    "chat_log_id": chat_log_id,
-                    "visitor_email": visitor_email,
-                }
-            )
+            .insert({"chat_log_id": chat_log_id, "visitor_email": visitor_email})
             .execute()
         )
-    except Exception as exc:
-        return _error_response(f"Failed to save escalation: {exc}", status_code=500)
+    except Exception:
+        return _error_response("Failed to save escalation", status_code=500)
 
     if not insert_result.data:
-        return _error_response("Failed to save escalation: no data returned", status_code=500)
+        return _error_response("Failed to save escalation", status_code=500)
 
-    return {
-        "status": "ok",
-        "escalation_id": insert_result.data[0]["id"],
-    }
+    return {"status": "ok", "escalation_id": insert_result.data[0]["id"]}
 
 
 @app.post("/api/py/business-profile")
-def upsert_business_profile(body: BusinessProfileRequest):
-    if supabase is None:
-        return _error_response(
-            "Supabase is not configured — check SUPABASE_URL and SUPABASE_SERVICE_KEY",
-            status_code=500,
-        )
-
-    business_id = body.business_id.strip()
-    if not business_id:
-        return _error_response("business_id is required")
-
+def upsert_business_profile(
+    body: BusinessProfileRequest,
+    business_id: str = Depends(current_business_id),
+):
     row = {
         "id": business_id,
         "name": body.name,
@@ -689,25 +667,17 @@ def upsert_business_profile(body: BusinessProfileRequest):
 
     try:
         result = supabase.table("businesses").upsert(row).execute()
-    except Exception as exc:
-        return _error_response(f"Failed to save business profile: {exc}", status_code=500)
+    except Exception:
+        return _error_response("Failed to save business profile", status_code=500)
 
     if not result.data:
-        return _error_response(
-            "Failed to save business profile: no data returned", status_code=500
-        )
+        return _error_response("Failed to save business profile", status_code=500)
 
     return {"status": "ok", "profile": result.data[0]}
 
 
-@app.get("/api/py/business-profile/{business_id}")
-def get_business_profile(business_id: str):
-    if supabase is None:
-        return _error_response(
-            "Supabase is not configured — check SUPABASE_URL and SUPABASE_SERVICE_KEY",
-            status_code=500,
-        )
-
+@app.get("/api/py/business-profile")
+def get_business_profile(business_id: str = Depends(current_business_id)):
     try:
         result = (
             supabase.table("businesses")
@@ -716,8 +686,8 @@ def get_business_profile(business_id: str):
             .limit(1)
             .execute()
         )
-    except Exception as exc:
-        return _error_response(f"Failed to load business profile: {exc}", status_code=500)
+    except Exception:
+        return _error_response("Failed to load business profile", status_code=500)
 
     if not result.data:
         return {

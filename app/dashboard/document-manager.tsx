@@ -3,6 +3,8 @@
 import { CircleAlert, Link2, Type } from "lucide-react";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 
+import { authHeaders } from "@/lib/auth-headers";
+
 import { useBusinessId } from "./business-id-context";
 import { createClient } from "@/lib/supabase/client";
 
@@ -101,9 +103,8 @@ export default function DocumentManager() {
       setStage("uploading");
       const uploadResponse = await fetch(`${API_URL}/api/py/upload`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await authHeaders(),
         body: JSON.stringify({
-          business_id: businessId,
           source_type: sourceType,
           content,
           title: trimmedTitle,
@@ -122,8 +123,7 @@ export default function DocumentManager() {
         `${API_URL}/api/py/process/${documentId}`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ business_id: businessId }),
+          headers: await authHeaders(),
         }
       );
       const processData = await processResponse.json();

@@ -3,6 +3,8 @@
 import { Check, CircleAlert } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
 
+import { authHeaders } from "@/lib/auth-headers";
+
 import { useBusinessId } from "./business-id-context";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL;
@@ -43,9 +45,9 @@ export default function BusinessProfile() {
 
     async function loadProfile() {
       try {
-        const response = await fetch(
-          `${API_URL}/api/py/business-profile/${businessId}`
-        );
+        const response = await fetch(`${API_URL}/api/py/business-profile`, {
+          headers: await authHeaders(),
+        });
         const data = await response.json();
 
         if (!response.ok || data.status === "error") {
@@ -97,9 +99,8 @@ export default function BusinessProfile() {
     try {
       const response = await fetch(`${API_URL}/api/py/business-profile`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await authHeaders(),
         body: JSON.stringify({
-          business_id: businessId,
           name,
           description,
           tone,
